@@ -1,11 +1,10 @@
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import cors from 'cors';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { createDatabase } from './db.ts';
+import { createDatabase, type DbClient, type SqlParam } from './db.js';
 import {
   canTransition,
   STATUS_META,
@@ -26,7 +25,7 @@ import {
   type TicketStatus,
   type User,
   type UserRole,
-} from '../shared/types.ts';
+} from '../shared/types.js';
 
 const createTicketSchema = z.object({
   title: z.string().trim().min(3, 'Title must be at least 3 characters').max(200),
@@ -103,7 +102,7 @@ interface RawTicketRow {
   closed_at: string | null;
   created_at: string;
   updated_at: string;
-  comment_count: number;
+  comment_count: number | string;
 }
 
 function mapTicket(row: RawTicketRow): Ticket {
@@ -176,14 +175,15 @@ const TICKET_BASE_SELECT = `
   LEFT JOIN users asg ON asg.id = t.assignee_id
 `;
 
-function getTicketDetail(
-  db: DatabaseSync,
+async function getTicketDetail(
+  db: DbClient,
   ticketId: string,
   viewerRole?: UserRole
-): TicketDetail | null {
-  const row = db
-    .prepare(`${TICKET_BASE_SELECT} WHERE t.id = ?`)
-    .get(ticketId) as RawTicketRow | undefined;
+): Promise<TicketDetail | null> {
+  const row = await db.get<RawTicketRow>(
+    `${TICKET_BASE_SELECT} WHERE t.id = $1`,
+    [ticketId]
+  );
 
   if (!row) return null;
 
@@ -197,7 +197,7 @@ function getTicketDetail(
                c.body, c.is_internal, c.created_at
         FROM ticket_comments c
         JOIN users u ON u.id = c.author_id
-        WHERE c.ticket_id = ? AND c.is_internal = 0
+        WHERE c.ticket_id = $1 AND c.is_internal = 0
         ORDER BY c.created_at ASC
       `
       : `
@@ -206,11 +206,11 @@ function getTicketDetail(
                c.body, c.is_internal, c.created_at
         FROM ticket_comments c
         JOIN users u ON u.id = c.author_id
-        WHERE c.ticket_id = ?
+        WHERE c.ticket_id = $1
         ORDER BY c.created_at ASC
       `;
 
-  const commentRows = db.prepare(commentQuery).all(ticketId) as Array<{
+  const commentRows = await db.all<{
     id: string;
     ticket_id: string;
     author_id: string;
@@ -218,9 +218,9 @@ function getTicketDetail(
     author_role: UserRole;
     author_avatar_color: string;
     body: string;
-    is_internal: number;
+    is_internal: number | boolean;
     created_at: string;
-  }>;
+  }>(commentQuery, [ticketId]);
 
   const comments: TicketComment[] = commentRows.map((c) => ({
     id: c.id,
@@ -234,18 +234,7 @@ function getTicketDetail(
     createdAt: c.created_at,
   }));
 
-  const activityRows = db
-    .prepare(
-      `
-      SELECT a.id, a.ticket_id, a.actor_id, u.name AS actor_name,
-             a.action, a.field, a.old_value, a.new_value, a.created_at
-      FROM ticket_activities a
-      JOIN users u ON u.id = a.actor_id
-      WHERE a.ticket_id = ?
-      ORDER BY a.created_at ASC
-    `
-    )
-    .all(ticketId) as Array<{
+  const activityRows = await db.all<{
     id: string;
     ticket_id: string;
     actor_id: string;
@@ -255,7 +244,17 @@ function getTicketDetail(
     old_value: string | null;
     new_value: string | null;
     created_at: string;
-  }>;
+  }>(
+    `
+      SELECT a.id, a.ticket_id, a.actor_id, u.name AS actor_name,
+             a.action, a.field, a.old_value, a.new_value, a.created_at
+      FROM ticket_activities a
+      JOIN users u ON u.id = a.actor_id
+      WHERE a.ticket_id = $1
+      ORDER BY a.created_at ASC
+    `,
+    [ticketId]
+  );
 
   const activities: TicketActivity[] = activityRows.map((a) => ({
     id: a.id,
@@ -277,8 +276,8 @@ function getTicketDetail(
   };
 }
 
-function logActivity(
-  db: DatabaseSync,
+async function logActivity(
+  db: DbClient,
   ticketId: string,
   actorId: string,
   action: string,
@@ -286,25 +285,57 @@ function logActivity(
   oldValue: string | null,
   newValue: string | null,
   createdAt: string
-): void {
-  db.prepare(
+): Promise<void> {
+  await db.run(
     `INSERT INTO ticket_activities (id, ticket_id, actor_id, action, field, old_value, new_value, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    crypto.randomUUID(),
-    ticketId,
-    actorId,
-    action,
-    field,
-    oldValue,
-    newValue,
-    createdAt
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+    [
+      crypto.randomUUID(),
+      ticketId,
+      actorId,
+      action,
+      field,
+      oldValue,
+      newValue,
+      createdAt,
+    ]
   );
+}
+
+async function fetchStats(db: DbClient, nowIso: string): Promise<DashboardStats> {
+  const statsRow = await db.get<Record<string, number | string | null>>(
+    `
+      SELECT
+        COUNT(*) AS total,
+        SUM(CASE WHEN status NOT IN ('resolved', 'closed') THEN 1 ELSE 0 END) AS open,
+        SUM(CASE WHEN status NOT IN ('resolved', 'closed') AND assignee_id IS NULL THEN 1 ELSE 0 END) AS unassigned,
+        SUM(CASE WHEN status = 'in_progress' THEN 1 ELSE 0 END) AS in_progress,
+        SUM(CASE WHEN status = 'waiting_on_requester' THEN 1 ELSE 0 END) AS waiting_on_requester,
+        SUM(CASE WHEN status = 'resolved' THEN 1 ELSE 0 END) AS resolved,
+        SUM(CASE WHEN status = 'closed' THEN 1 ELSE 0 END) AS closed,
+        SUM(CASE WHEN status NOT IN ('resolved', 'closed') AND priority = 'urgent' THEN 1 ELSE 0 END) AS urgent_open,
+        SUM(CASE WHEN status NOT IN ('resolved', 'closed') AND sla_due_at < $1 THEN 1 ELSE 0 END) AS sla_breached
+      FROM tickets
+    `,
+    [nowIso]
+  );
+
+  return {
+    total: Number(statsRow?.total ?? 0),
+    open: Number(statsRow?.open ?? 0),
+    unassigned: Number(statsRow?.unassigned ?? 0),
+    inProgress: Number(statsRow?.in_progress ?? 0),
+    waitingOnRequester: Number(statsRow?.waiting_on_requester ?? 0),
+    resolved: Number(statsRow?.resolved ?? 0),
+    closed: Number(statsRow?.closed ?? 0),
+    urgentOpen: Number(statsRow?.urgent_open ?? 0),
+    slaBreached: Number(statsRow?.sla_breached ?? 0),
+  };
 }
 
 export function createApp(dbPath?: string): {
   app: express.Express;
-  db: DatabaseSync;
+  db: DbClient;
 } {
   const db = createDatabase(dbPath);
   const app = express();
@@ -312,329 +343,277 @@ export function createApp(dbPath?: string): {
   app.use(cors());
   app.use(express.json());
 
-  app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ status: 'ok', timestamp: new Date().toISOString() });
-  });
-
-  app.get('/api/bootstrap', (_req: Request, res: Response) => {
-    const userRows = db
-      .prepare(
-        'SELECT id, name, email, role, department, avatar_color FROM users ORDER BY role ASC, name ASC'
-      )
-      .all() as Array<{
-      id: string;
-      name: string;
-      email: string;
-      role: UserRole;
-      department: string;
-      avatar_color: string;
-    }>;
-
-    const users: User[] = userRows.map((u) => ({
-      id: u.id,
-      name: u.name,
-      email: u.email,
-      role: u.role,
-      department: u.department,
-      avatarColor: u.avatar_color,
-    }));
-
-    const queueRows = db
-      .prepare(
-        `
-        SELECT
-          q.id, q.slug, q.name, q.description, q.sla_hours, q.color,
-          COUNT(t.id) AS total_count,
-          SUM(CASE WHEN t.status NOT IN ('resolved', 'closed') THEN 1 ELSE 0 END) AS open_count,
-          SUM(CASE WHEN t.status NOT IN ('resolved', 'closed') AND t.assignee_id IS NULL THEN 1 ELSE 0 END) AS unassigned_count
-        FROM queues q
-        LEFT JOIN tickets t ON t.queue_id = q.id
-        GROUP BY q.id
-        ORDER BY q.name ASC
-      `
-      )
-      .all() as Array<{
-      id: string;
-      slug: string;
-      name: string;
-      description: string;
-      sla_hours: number;
-      color: string;
-      total_count: number;
-      open_count: number | null;
-      unassigned_count: number | null;
-    }>;
-
-    const queues: Queue[] = queueRows.map((q) => ({
-      id: q.id,
-      slug: q.slug,
-      name: q.name,
-      description: q.description,
-      slaHours: q.sla_hours,
-      color: q.color,
-      totalCount: Number(q.total_count ?? 0),
-      openCount: Number(q.open_count ?? 0),
-      unassignedCount: Number(q.unassigned_count ?? 0),
-    }));
-
-    const nowIso = new Date().toISOString();
-    const statsRow = db
-      .prepare(
-        `
-        SELECT
-          COUNT(*) AS total,
-          SUM(CASE WHEN status NOT IN ('resolved', 'closed') THEN 1 ELSE 0 END) AS open,
-          SUM(CASE WHEN status NOT IN ('resolved', 'closed') AND assignee_id IS NULL THEN 1 ELSE 0 END) AS unassigned,
-          SUM(CASE WHEN status = 'in_progress' THEN 1 ELSE 0 END) AS in_progress,
-          SUM(CASE WHEN status = 'waiting_on_requester' THEN 1 ELSE 0 END) AS waiting_on_requester,
-          SUM(CASE WHEN status = 'resolved' THEN 1 ELSE 0 END) AS resolved,
-          SUM(CASE WHEN status = 'closed' THEN 1 ELSE 0 END) AS closed,
-          SUM(CASE WHEN status NOT IN ('resolved', 'closed') AND priority = 'urgent' THEN 1 ELSE 0 END) AS urgent_open,
-          SUM(CASE WHEN status NOT IN ('resolved', 'closed') AND sla_due_at < ? THEN 1 ELSE 0 END) AS sla_breached
-        FROM tickets
-      `
-      )
-      .get(nowIso) as Record<string, number | null>;
-
-    const stats: DashboardStats = {
-      total: Number(statsRow.total ?? 0),
-      open: Number(statsRow.open ?? 0),
-      unassigned: Number(statsRow.unassigned ?? 0),
-      inProgress: Number(statsRow.in_progress ?? 0),
-      waitingOnRequester: Number(statsRow.waiting_on_requester ?? 0),
-      resolved: Number(statsRow.resolved ?? 0),
-      closed: Number(statsRow.closed ?? 0),
-      urgentOpen: Number(statsRow.urgent_open ?? 0),
-      slaBreached: Number(statsRow.sla_breached ?? 0),
-    };
-
-    const payload: BootstrapPayload = { users, queues, stats };
-    res.json(payload);
-  });
-
-  app.get('/api/dashboard', (_req: Request, res: Response) => {
-    const nowIso = new Date().toISOString();
-
-    const statsRow = db
-      .prepare(
-        `
-        SELECT
-          COUNT(*) AS total,
-          SUM(CASE WHEN status NOT IN ('resolved', 'closed') THEN 1 ELSE 0 END) AS open,
-          SUM(CASE WHEN status NOT IN ('resolved', 'closed') AND assignee_id IS NULL THEN 1 ELSE 0 END) AS unassigned,
-          SUM(CASE WHEN status = 'in_progress' THEN 1 ELSE 0 END) AS in_progress,
-          SUM(CASE WHEN status = 'waiting_on_requester' THEN 1 ELSE 0 END) AS waiting_on_requester,
-          SUM(CASE WHEN status = 'resolved' THEN 1 ELSE 0 END) AS resolved,
-          SUM(CASE WHEN status = 'closed' THEN 1 ELSE 0 END) AS closed,
-          SUM(CASE WHEN status NOT IN ('resolved', 'closed') AND priority = 'urgent' THEN 1 ELSE 0 END) AS urgent_open,
-          SUM(CASE WHEN status NOT IN ('resolved', 'closed') AND sla_due_at < ? THEN 1 ELSE 0 END) AS sla_breached
-        FROM tickets
-      `
-      )
-      .get(nowIso) as Record<string, number | null>;
-
-    const stats: DashboardStats = {
-      total: Number(statsRow.total ?? 0),
-      open: Number(statsRow.open ?? 0),
-      unassigned: Number(statsRow.unassigned ?? 0),
-      inProgress: Number(statsRow.in_progress ?? 0),
-      waitingOnRequester: Number(statsRow.waiting_on_requester ?? 0),
-      resolved: Number(statsRow.resolved ?? 0),
-      closed: Number(statsRow.closed ?? 0),
-      urgentOpen: Number(statsRow.urgent_open ?? 0),
-      slaBreached: Number(statsRow.sla_breached ?? 0),
-    };
-
-    const statusRows = db
-      .prepare('SELECT status, COUNT(*) AS count FROM tickets GROUP BY status')
-      .all() as Array<{ status: TicketStatus; count: number }>;
-    const statusMap = new Map(statusRows.map((r) => [r.status, Number(r.count)]));
-    const byStatus = TICKET_STATUSES.map((s) => ({
-      status: s,
-      count: statusMap.get(s) ?? 0,
-    }));
-
-    const priorityRows = db
-      .prepare(
-        "SELECT priority, COUNT(*) AS count FROM tickets WHERE status NOT IN ('resolved', 'closed') GROUP BY priority"
-      )
-      .all() as Array<{ priority: TicketPriority; count: number }>;
-    const priorityMap = new Map(
-      priorityRows.map((r) => [r.priority, Number(r.count)])
-    );
-    const byPriority = TICKET_PRIORITIES.map((p) => ({
-      priority: p,
-      count: priorityMap.get(p) ?? 0,
-    }));
-
-    const queueRows = db
-      .prepare(
-        `
-        SELECT
-          q.id AS queue_id,
-          q.name,
-          q.color,
-          q.sla_hours,
-          COUNT(t.id) AS total_count,
-          SUM(CASE WHEN t.status NOT IN ('resolved', 'closed') THEN 1 ELSE 0 END) AS open_count,
-          SUM(CASE WHEN t.status NOT IN ('resolved', 'closed') AND t.assignee_id IS NULL THEN 1 ELSE 0 END) AS unassigned_count,
-          SUM(CASE WHEN t.status NOT IN ('resolved', 'closed') AND t.sla_due_at < ? THEN 1 ELSE 0 END) AS breached_count
-        FROM queues q
-        LEFT JOIN tickets t ON t.queue_id = q.id
-        GROUP BY q.id
-        ORDER BY open_count DESC, q.name ASC
-      `
-      )
-      .all(nowIso) as Array<{
-      queue_id: string;
-      name: string;
-      color: string;
-      sla_hours: number;
-      total_count: number;
-      open_count: number | null;
-      unassigned_count: number | null;
-      breached_count: number | null;
-    }>;
-
-    const byQueue = queueRows.map((q) => ({
-      queueId: q.queue_id,
-      name: q.name,
-      color: q.color,
-      slaHours: q.sla_hours,
-      totalCount: Number(q.total_count ?? 0),
-      openCount: Number(q.open_count ?? 0),
-      unassignedCount: Number(q.unassigned_count ?? 0),
-      breachedCount: Number(q.breached_count ?? 0),
-    }));
-
-    const agentRows = db
-      .prepare(
-        `
-        SELECT
-          u.id AS user_id,
-          u.name,
-          u.department,
-          u.avatar_color,
-          SUM(CASE WHEN t.status NOT IN ('resolved', 'closed') THEN 1 ELSE 0 END) AS open_count,
-          SUM(CASE WHEN t.status = 'in_progress' THEN 1 ELSE 0 END) AS in_progress_count,
-          SUM(CASE WHEN t.status IN ('resolved', 'closed') THEN 1 ELSE 0 END) AS resolved_count
-        FROM users u
-        LEFT JOIN tickets t ON t.assignee_id = u.id
-        WHERE u.role IN ('agent', 'admin')
-        GROUP BY u.id
-        ORDER BY open_count DESC, u.name ASC
-      `
-      )
-      .all() as Array<{
-      user_id: string;
-      name: string;
-      department: string;
-      avatar_color: string;
-      open_count: number | null;
-      in_progress_count: number | null;
-      resolved_count: number | null;
-    }>;
-
-    const agentWorkload: AgentWorkload[] = agentRows.map((a) => ({
-      userId: a.user_id,
-      name: a.name,
-      department: a.department,
-      avatarColor: a.avatar_color,
-      openCount: Number(a.open_count ?? 0),
-      inProgressCount: Number(a.in_progress_count ?? 0),
-      resolvedCount: Number(a.resolved_count ?? 0),
-    }));
-
-    const urgentRows = db
-      .prepare(
-        `
-        ${TICKET_BASE_SELECT}
-        WHERE t.status NOT IN ('resolved', 'closed')
-          AND (t.priority IN ('urgent', 'high') OR t.assignee_id IS NULL OR t.sla_due_at < ?)
-        ORDER BY
-          CASE WHEN t.sla_due_at < ? THEN 0 ELSE 1 END ASC,
-          CASE t.priority WHEN 'urgent' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END ASC,
-          t.created_at ASC
-        LIMIT 6
-      `
-      )
-      .all(nowIso, nowIso) as unknown as RawTicketRow[];
-
-    const recentRows = db
-      .prepare(
-        `
-        SELECT
-          a.id, a.ticket_id, a.actor_id, u.name AS actor_name,
-          a.action, a.field, a.old_value, a.new_value, a.created_at,
-          t.ticket_key, t.title AS ticket_title
-        FROM ticket_activities a
-        JOIN users u ON u.id = a.actor_id
-        JOIN tickets t ON t.id = a.ticket_id
-        ORDER BY a.created_at DESC
-        LIMIT 8
-      `
-      )
-      .all() as Array<{
-      id: string;
-      ticket_id: string;
-      actor_id: string;
-      actor_name: string;
-      action: string;
-      field: string | null;
-      old_value: string | null;
-      new_value: string | null;
-      created_at: string;
-      ticket_key: string;
-      ticket_title: string;
-    }>;
-
-    const analytics: DashboardAnalytics = {
-      stats,
-      byStatus,
-      byPriority,
-      byQueue,
-      agentWorkload,
-      urgentTickets: urgentRows.map(mapTicket),
-      recentActivity: recentRows.map((r) => ({
-        id: r.id,
-        ticketId: r.ticket_id,
-        actorId: r.actor_id,
-        actorName: r.actor_name,
-        action: r.action,
-        field: r.field,
-        oldValue: r.old_value,
-        newValue: r.new_value,
-        createdAt: r.created_at,
-        ticketKey: r.ticket_key,
-        ticketTitle: r.ticket_title,
-      })),
-    };
-
-    res.json(analytics);
-  });
-
-  app.post('/api/queues', (req: Request, res: Response) => {
-    const parsed = createQueueSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid queue data', details: parsed.error.flatten() });
-      return;
-    }
-
-    const { name, description, slaHours, color } = parsed.data;
-    const slug = name
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-|-$/g, '');
-    const id = `q-${slug}-${crypto.randomBytes(2).toString('hex')}`;
-
+  app.get('/api/health', async (_req: Request, res: Response, next: NextFunction) => {
     try {
-      db.prepare(
-        'INSERT INTO queues (id, slug, name, description, sla_hours, color) VALUES (?, ?, ?, ?, ?, ?)'
-      ).run(id, `${slug}-${crypto.randomBytes(2).toString('hex')}`, name, description, slaHours, color);
+      await db.ensureReady();
+      res.json({
+        status: 'ok',
+        dialect: db.dialect,
+        timestamp: new Date().toISOString(),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/bootstrap', async (_req: Request, res: Response, next: NextFunction) => {
+    try {
+      const userRows = await db.all<{
+        id: string;
+        name: string;
+        email: string;
+        role: UserRole;
+        department: string;
+        avatar_color: string;
+      }>(
+        'SELECT id, name, email, role, department, avatar_color FROM users ORDER BY role ASC, name ASC'
+      );
+
+      const users: User[] = userRows.map((u) => ({
+        id: u.id,
+        name: u.name,
+        email: u.email,
+        role: u.role,
+        department: u.department,
+        avatarColor: u.avatar_color,
+      }));
+
+      const queueRows = await db.all<{
+        id: string;
+        slug: string;
+        name: string;
+        description: string;
+        sla_hours: number | string;
+        color: string;
+        total_count: number | string;
+        open_count: number | string | null;
+        unassigned_count: number | string | null;
+      }>(
+        `
+          SELECT
+            q.id, q.slug, q.name, q.description, q.sla_hours, q.color,
+            COUNT(t.id) AS total_count,
+            SUM(CASE WHEN t.status NOT IN ('resolved', 'closed') THEN 1 ELSE 0 END) AS open_count,
+            SUM(CASE WHEN t.status NOT IN ('resolved', 'closed') AND t.assignee_id IS NULL THEN 1 ELSE 0 END) AS unassigned_count
+          FROM queues q
+          LEFT JOIN tickets t ON t.queue_id = q.id
+          GROUP BY q.id, q.slug, q.name, q.description, q.sla_hours, q.color
+          ORDER BY q.name ASC
+        `
+      );
+
+      const queues: Queue[] = queueRows.map((q) => ({
+        id: q.id,
+        slug: q.slug,
+        name: q.name,
+        description: q.description,
+        slaHours: Number(q.sla_hours),
+        color: q.color,
+        totalCount: Number(q.total_count ?? 0),
+        openCount: Number(q.open_count ?? 0),
+        unassignedCount: Number(q.unassigned_count ?? 0),
+      }));
+
+      const stats = await fetchStats(db, new Date().toISOString());
+      const payload: BootstrapPayload = { users, queues, stats };
+      res.json(payload);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/dashboard', async (_req: Request, res: Response, next: NextFunction) => {
+    try {
+      const nowIso = new Date().toISOString();
+      const stats = await fetchStats(db, nowIso);
+
+      const statusRows = await db.all<{ status: TicketStatus; count: number | string }>(
+        'SELECT status, COUNT(*) AS count FROM tickets GROUP BY status'
+      );
+      const statusMap = new Map(statusRows.map((r) => [r.status, Number(r.count)]));
+      const byStatus = TICKET_STATUSES.map((s) => ({
+        status: s,
+        count: statusMap.get(s) ?? 0,
+      }));
+
+      const priorityRows = await db.all<{ priority: TicketPriority; count: number | string }>(
+        "SELECT priority, COUNT(*) AS count FROM tickets WHERE status NOT IN ('resolved', 'closed') GROUP BY priority"
+      );
+      const priorityMap = new Map(
+        priorityRows.map((r) => [r.priority, Number(r.count)])
+      );
+      const byPriority = TICKET_PRIORITIES.map((p) => ({
+        priority: p,
+        count: priorityMap.get(p) ?? 0,
+      }));
+
+      const queueRows = await db.all<{
+        queue_id: string;
+        name: string;
+        color: string;
+        sla_hours: number | string;
+        total_count: number | string;
+        open_count: number | string | null;
+        unassigned_count: number | string | null;
+        breached_count: number | string | null;
+      }>(
+        `
+          SELECT
+            q.id AS queue_id,
+            q.name,
+            q.color,
+            q.sla_hours,
+            COUNT(t.id) AS total_count,
+            SUM(CASE WHEN t.status NOT IN ('resolved', 'closed') THEN 1 ELSE 0 END) AS open_count,
+            SUM(CASE WHEN t.status NOT IN ('resolved', 'closed') AND t.assignee_id IS NULL THEN 1 ELSE 0 END) AS unassigned_count,
+            SUM(CASE WHEN t.status NOT IN ('resolved', 'closed') AND t.sla_due_at < $1 THEN 1 ELSE 0 END) AS breached_count
+          FROM queues q
+          LEFT JOIN tickets t ON t.queue_id = q.id
+          GROUP BY q.id, q.name, q.color, q.sla_hours
+          ORDER BY open_count DESC, q.name ASC
+        `,
+        [nowIso]
+      );
+
+      const byQueue = queueRows.map((q) => ({
+        queueId: q.queue_id,
+        name: q.name,
+        color: q.color,
+        slaHours: Number(q.sla_hours),
+        totalCount: Number(q.total_count ?? 0),
+        openCount: Number(q.open_count ?? 0),
+        unassignedCount: Number(q.unassigned_count ?? 0),
+        breachedCount: Number(q.breached_count ?? 0),
+      }));
+
+      const agentRows = await db.all<{
+        user_id: string;
+        name: string;
+        department: string;
+        avatar_color: string;
+        open_count: number | string | null;
+        in_progress_count: number | string | null;
+        resolved_count: number | string | null;
+      }>(
+        `
+          SELECT
+            u.id AS user_id,
+            u.name,
+            u.department,
+            u.avatar_color,
+            SUM(CASE WHEN t.status NOT IN ('resolved', 'closed') THEN 1 ELSE 0 END) AS open_count,
+            SUM(CASE WHEN t.status = 'in_progress' THEN 1 ELSE 0 END) AS in_progress_count,
+            SUM(CASE WHEN t.status IN ('resolved', 'closed') THEN 1 ELSE 0 END) AS resolved_count
+          FROM users u
+          LEFT JOIN tickets t ON t.assignee_id = u.id
+          WHERE u.role IN ('agent', 'admin')
+          GROUP BY u.id, u.name, u.department, u.avatar_color
+          ORDER BY open_count DESC, u.name ASC
+        `
+      );
+
+      const agentWorkload: AgentWorkload[] = agentRows.map((a) => ({
+        userId: a.user_id,
+        name: a.name,
+        department: a.department,
+        avatarColor: a.avatar_color,
+        openCount: Number(a.open_count ?? 0),
+        inProgressCount: Number(a.in_progress_count ?? 0),
+        resolvedCount: Number(a.resolved_count ?? 0),
+      }));
+
+      const urgentRows = await db.all<RawTicketRow>(
+        `
+          ${TICKET_BASE_SELECT}
+          WHERE t.status NOT IN ('resolved', 'closed')
+            AND (t.priority IN ('urgent', 'high') OR t.assignee_id IS NULL OR t.sla_due_at < $1)
+          ORDER BY
+            CASE WHEN t.sla_due_at < $1 THEN 0 ELSE 1 END ASC,
+            CASE t.priority WHEN 'urgent' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END ASC,
+            t.created_at ASC
+          LIMIT 6
+        `,
+        [nowIso]
+      );
+
+      const recentRows = await db.all<{
+        id: string;
+        ticket_id: string;
+        actor_id: string;
+        actor_name: string;
+        action: string;
+        field: string | null;
+        old_value: string | null;
+        new_value: string | null;
+        created_at: string;
+        ticket_key: string;
+        ticket_title: string;
+      }>(
+        `
+          SELECT
+            a.id, a.ticket_id, a.actor_id, u.name AS actor_name,
+            a.action, a.field, a.old_value, a.new_value, a.created_at,
+            t.ticket_key, t.title AS ticket_title
+          FROM ticket_activities a
+          JOIN users u ON u.id = a.actor_id
+          JOIN tickets t ON t.id = a.ticket_id
+          ORDER BY a.created_at DESC
+          LIMIT 8
+        `
+      );
+
+      const analytics: DashboardAnalytics = {
+        stats,
+        byStatus,
+        byPriority,
+        byQueue,
+        agentWorkload,
+        urgentTickets: urgentRows.map(mapTicket),
+        recentActivity: recentRows.map((r) => ({
+          id: r.id,
+          ticketId: r.ticket_id,
+          actorId: r.actor_id,
+          actorName: r.actor_name,
+          action: r.action,
+          field: r.field,
+          oldValue: r.old_value,
+          newValue: r.new_value,
+          createdAt: r.created_at,
+          ticketKey: r.ticket_key,
+          ticketTitle: r.ticket_title,
+        })),
+      };
+
+      res.json(analytics);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/queues', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const parsed = createQueueSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid queue data', details: parsed.error.flatten() });
+        return;
+      }
+
+      const { name, description, slaHours, color } = parsed.data;
+      const slug = name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '');
+      const id = `q-${slug}-${crypto.randomBytes(2).toString('hex')}`;
+      const uniqueSlug = `${slug}-${crypto.randomBytes(2).toString('hex')}`;
+
+      await db.run(
+        'INSERT INTO queues (id, slug, name, description, sla_hours, color) VALUES ($1, $2, $3, $4, $5, $6)',
+        [id, uniqueSlug, name, description, slaHours, color]
+      );
 
       res.status(201).json({
         id,
-        slug,
+        slug: uniqueSlug,
         name,
         description,
         slaHours,
@@ -644,494 +623,537 @@ export function createApp(dbPath?: string): {
         totalCount: 0,
       });
     } catch (err) {
-      res.status(400).json({ error: 'Failed to create queue', details: String(err) });
+      next(err);
     }
   });
 
-  app.get('/api/tickets', (req: Request, res: Response) => {
-    const {
-      queueId,
-      status,
-      priority,
-      assigneeId,
-      requesterId,
-      search,
-      sort,
-      page: pageParam,
-      pageSize: pageSizeParam,
-    } = req.query;
+  app.get('/api/tickets', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const {
+        queueId,
+        status,
+        priority,
+        assigneeId,
+        requesterId,
+        search,
+        sort,
+        page: pageParam,
+        pageSize: pageSizeParam,
+      } = req.query;
 
-    const conditions: string[] = [];
-    const params: Array<string> = [];
+      const conditions: string[] = [];
+      const params: SqlParam[] = [];
+      const addParam = (val: SqlParam) => {
+        params.push(val);
+        return `$${params.length}`;
+      };
 
-    if (typeof queueId === 'string' && queueId && queueId !== 'all') {
-      conditions.push('t.queue_id = ?');
-      params.push(queueId);
-    }
-    if (typeof status === 'string' && status && status !== 'all') {
-      if (status === 'open') {
-        conditions.push("t.status NOT IN ('resolved', 'closed')");
-      } else {
-        conditions.push('t.status = ?');
-        params.push(status);
+      if (typeof queueId === 'string' && queueId && queueId !== 'all') {
+        conditions.push(`t.queue_id = ${addParam(queueId)}`);
       }
-    }
-    if (typeof priority === 'string' && priority && priority !== 'all') {
-      conditions.push('t.priority = ?');
-      params.push(priority);
-    }
-    if (typeof assigneeId === 'string' && assigneeId && assigneeId !== 'all') {
-      if (assigneeId === 'unassigned') {
-        conditions.push('t.assignee_id IS NULL');
-      } else {
-        conditions.push('t.assignee_id = ?');
-        params.push(assigneeId);
+      if (typeof status === 'string' && status && status !== 'all') {
+        if (status === 'open') {
+          conditions.push("t.status NOT IN ('resolved', 'closed')");
+        } else {
+          conditions.push(`t.status = ${addParam(status)}`);
+        }
       }
-    }
-    if (typeof requesterId === 'string' && requesterId && requesterId !== 'all') {
-      conditions.push('t.requester_id = ?');
-      params.push(requesterId);
-    }
-    if (typeof search === 'string' && search.trim()) {
-      const like = `%${search.trim()}%`;
-      conditions.push(
-        '(t.ticket_key LIKE ? OR t.title LIKE ? OR t.description LIKE ? OR req.name LIKE ? OR t.location LIKE ?)'
+      if (typeof priority === 'string' && priority && priority !== 'all') {
+        conditions.push(`t.priority = ${addParam(priority)}`);
+      }
+      if (typeof assigneeId === 'string' && assigneeId && assigneeId !== 'all') {
+        if (assigneeId === 'unassigned') {
+          conditions.push('t.assignee_id IS NULL');
+        } else {
+          conditions.push(`t.assignee_id = ${addParam(assigneeId)}`);
+        }
+      }
+      if (typeof requesterId === 'string' && requesterId && requesterId !== 'all') {
+        conditions.push(`t.requester_id = ${addParam(requesterId)}`);
+      }
+      if (typeof search === 'string' && search.trim()) {
+        const like = `%${search.trim().toLowerCase()}%`;
+        const p = addParam(like);
+        conditions.push(
+          `(LOWER(t.ticket_key) LIKE ${p} OR LOWER(t.title) LIKE ${p} OR LOWER(t.description) LIKE ${p} OR LOWER(req.name) LIKE ${p} OR LOWER(t.location) LIKE ${p})`
+        );
+      }
+
+      const whereClause =
+        conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
+      let orderClause = 'ORDER BY t.updated_at DESC';
+      if (sort === 'priority') {
+        orderClause = `
+          ORDER BY
+            CASE t.priority
+              WHEN 'urgent' THEN 1
+              WHEN 'high' THEN 2
+              WHEN 'medium' THEN 3
+              WHEN 'low' THEN 4
+            END ASC,
+            t.created_at ASC
+        `;
+      } else if (sort === 'sla') {
+        orderClause = 'ORDER BY t.sla_due_at ASC';
+      } else if (sort === 'newest') {
+        orderClause = 'ORDER BY t.created_at DESC';
+      } else if (sort === 'key') {
+        orderClause = 'ORDER BY t.ticket_key DESC';
+      }
+
+      const countRow = await db.get<{ total: number | string }>(
+        `SELECT COUNT(*) AS total FROM tickets t JOIN users req ON req.id = t.requester_id ${whereClause}`,
+        params
       );
-      params.push(like, like, like, like, like);
+      const total = Number(countRow?.total ?? 0);
+
+      const parsedPage = Math.max(1, Number(pageParam) || 1);
+      const parsedPageSize = Math.min(50, Math.max(1, Number(pageSizeParam) || 10));
+      const totalPages = Math.max(1, Math.ceil(total / parsedPageSize));
+      const safePage = Math.min(parsedPage, totalPages);
+      const offset = (safePage - 1) * parsedPageSize;
+
+      const limitPlaceholder = `$${params.length + 1}`;
+      const offsetPlaceholder = `$${params.length + 2}`;
+
+      const rows = await db.all<RawTicketRow>(
+        `${TICKET_BASE_SELECT} ${whereClause} ${orderClause} LIMIT ${limitPlaceholder} OFFSET ${offsetPlaceholder}`,
+        [...params, parsedPageSize, offset]
+      );
+
+      const payload: PaginatedTicketsResponse = {
+        tickets: rows.map(mapTicket),
+        total,
+        page: safePage,
+        pageSize: parsedPageSize,
+        totalPages,
+      };
+      res.json(payload);
+    } catch (err) {
+      next(err);
     }
-
-    const whereClause =
-      conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-
-    let orderClause = 'ORDER BY t.updated_at DESC';
-    if (sort === 'priority') {
-      orderClause = `
-        ORDER BY
-          CASE t.priority
-            WHEN 'urgent' THEN 1
-            WHEN 'high' THEN 2
-            WHEN 'medium' THEN 3
-            WHEN 'low' THEN 4
-          END ASC,
-          t.created_at ASC
-      `;
-    } else if (sort === 'sla') {
-      orderClause = 'ORDER BY t.sla_due_at ASC';
-    } else if (sort === 'newest') {
-      orderClause = 'ORDER BY t.created_at DESC';
-    } else if (sort === 'key') {
-      orderClause = 'ORDER BY t.ticket_key DESC';
-    }
-
-    const countRow = db
-      .prepare(
-        `SELECT COUNT(*) AS total FROM tickets t JOIN users req ON req.id = t.requester_id ${whereClause}`
-      )
-      .get(...params) as { total: number };
-    const total = Number(countRow.total ?? 0);
-
-    const parsedPage = Math.max(1, Number(pageParam) || 1);
-    const parsedPageSize = Math.min(50, Math.max(1, Number(pageSizeParam) || 10));
-    const totalPages = Math.max(1, Math.ceil(total / parsedPageSize));
-    const safePage = Math.min(parsedPage, totalPages);
-    const offset = (safePage - 1) * parsedPageSize;
-
-    const rows = db
-      .prepare(
-        `${TICKET_BASE_SELECT} ${whereClause} ${orderClause} LIMIT ? OFFSET ?`
-      )
-      .all(...params, parsedPageSize, offset) as unknown as RawTicketRow[];
-
-    const payload: PaginatedTicketsResponse = {
-      tickets: rows.map(mapTicket),
-      total,
-      page: safePage,
-      pageSize: parsedPageSize,
-      totalPages,
-    };
-    res.json(payload);
   });
 
-  app.post('/api/tickets', (req: Request, res: Response) => {
-    const parsed = createTicketSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid ticket payload', details: parsed.error.flatten() });
-      return;
-    }
-
-    const data = parsed.data;
-    const queue = db
-      .prepare('SELECT id, name, sla_hours FROM queues WHERE id = ?')
-      .get(data.queueId) as { id: string; name: string; sla_hours: number } | undefined;
-    if (!queue) {
-      res.status(404).json({ error: 'Queue not found' });
-      return;
-    }
-
-    const requester = db
-      .prepare('SELECT id, name FROM users WHERE id = ?')
-      .get(data.requesterId) as { id: string; name: string } | undefined;
-    if (!requester) {
-      res.status(404).json({ error: 'Requester not found' });
-      return;
-    }
-
-    let assigneeName: string | null = null;
-    if (data.assigneeId) {
-      const assignee = db
-        .prepare('SELECT id, name FROM users WHERE id = ?')
-        .get(data.assigneeId) as { id: string; name: string } | undefined;
-      if (!assignee) {
-        res.status(404).json({ error: 'Assignee not found' });
+  app.post('/api/tickets', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const parsed = createTicketSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid ticket payload', details: parsed.error.flatten() });
         return;
       }
-      assigneeName = assignee.name;
-    }
 
-    const seqRow = db
-      .prepare('SELECT next_num FROM ticket_seq WHERE id = 1')
-      .get() as { next_num: number };
-    const nextNum = seqRow.next_num;
-    db.prepare('UPDATE ticket_seq SET next_num = ? WHERE id = 1').run(nextNum + 1);
-
-    const id = `t-${nextNum}`;
-    const ticketKey = `TCK-${nextNum}`;
-    const now = new Date();
-    const nowIso = now.toISOString();
-    const slaDueIso = new Date(
-      now.getTime() + queue.sla_hours * 3600 * 1000
-    ).toISOString();
-
-    db.prepare(
-      `
-      INSERT INTO tickets (
-        id, ticket_key, title, description, status, priority,
-        queue_id, requester_id, assignee_id, location, tags_json,
-        sla_due_at, resolved_at, closed_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, 'new', ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
-    `
-    ).run(
-      id,
-      ticketKey,
-      data.title,
-      data.description,
-      data.priority,
-      data.queueId,
-      data.requesterId,
-      data.assigneeId ?? null,
-      data.location,
-      JSON.stringify(data.tags),
-      slaDueIso,
-      nowIso,
-      nowIso
-    );
-
-    logActivity(db, id, data.requesterId, 'created', null, null, 'new', nowIso);
-    if (assigneeName) {
-      logActivity(
-        db,
-        id,
-        data.requesterId,
-        'assigned',
-        'assignee',
-        null,
-        assigneeName,
-        nowIso
+      const data = parsed.data;
+      const queue = await db.get<{ id: string; name: string; sla_hours: number | string }>(
+        'SELECT id, name, sla_hours FROM queues WHERE id = $1',
+        [data.queueId]
       );
-    }
-
-    const detail = getTicketDetail(db, id);
-    res.status(201).json(detail);
-  });
-
-  app.get('/api/tickets/:id', (req: Request, res: Response) => {
-    const ticketId = String(req.params.id);
-    const role = req.query.role as UserRole | undefined;
-    const detail = getTicketDetail(db, ticketId, role);
-    if (!detail) {
-      res.status(404).json({ error: 'Ticket not found' });
-      return;
-    }
-    res.json(detail);
-  });
-
-  app.patch('/api/tickets/:id', (req: Request, res: Response) => {
-    const ticketId = String(req.params.id);
-    const parsed = updateTicketSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid update payload', details: parsed.error.flatten() });
-      return;
-    }
-
-    const existing = db
-      .prepare('SELECT * FROM tickets WHERE id = ?')
-      .get(ticketId) as Record<string, string | null> | undefined;
-    if (!existing) {
-      res.status(404).json({ error: 'Ticket not found' });
-      return;
-    }
-
-    const data = parsed.data;
-    const nowIso = new Date().toISOString();
-    const updates: string[] = [];
-    const values: Array<string | null> = [];
-
-    if (data.title !== undefined && data.title !== existing.title) {
-      updates.push('title = ?');
-      values.push(data.title);
-      logActivity(db, ticketId, data.actorId, 'updated', 'title', existing.title, data.title, nowIso);
-    }
-    if (data.description !== undefined && data.description !== existing.description) {
-      updates.push('description = ?');
-      values.push(data.description);
-      logActivity(db, ticketId, data.actorId, 'updated', 'description', null, 'Updated description', nowIso);
-    }
-    if (data.priority !== undefined && data.priority !== existing.priority) {
-      updates.push('priority = ?');
-      values.push(data.priority);
-      logActivity(db, ticketId, data.actorId, 'priority_changed', 'priority', existing.priority, data.priority, nowIso);
-    }
-    if (data.location !== undefined && data.location !== existing.location) {
-      updates.push('location = ?');
-      values.push(data.location);
-      logActivity(db, ticketId, data.actorId, 'updated', 'location', existing.location, data.location, nowIso);
-    }
-    if (data.tags !== undefined) {
-      const nextJson = JSON.stringify(data.tags);
-      if (nextJson !== existing.tags_json) {
-        updates.push('tags_json = ?');
-        values.push(nextJson);
-      }
-    }
-    if (data.queueId !== undefined && data.queueId !== existing.queue_id) {
-      const nextQueue = db
-        .prepare('SELECT id, name FROM queues WHERE id = ?')
-        .get(data.queueId) as { id: string; name: string } | undefined;
-      if (!nextQueue) {
-        res.status(404).json({ error: 'Target queue not found' });
+      if (!queue) {
+        res.status(404).json({ error: 'Queue not found' });
         return;
       }
-      const prevQueue = db
-        .prepare('SELECT name FROM queues WHERE id = ?')
-        .get(existing.queue_id) as { name: string } | undefined;
-      updates.push('queue_id = ?');
-      values.push(data.queueId);
-      logActivity(
-        db,
-        ticketId,
-        data.actorId,
-        'queue_changed',
-        'queue',
-        prevQueue?.name ?? existing.queue_id,
-        nextQueue.name,
-        nowIso
+
+      const requester = await db.get<{ id: string; name: string }>(
+        'SELECT id, name FROM users WHERE id = $1',
+        [data.requesterId]
       );
-    }
-    if (data.assigneeId !== undefined && data.assigneeId !== existing.assignee_id) {
-      let nextAssigneeName: string | null = 'Unassigned';
-      if (data.assigneeId !== null) {
-        const nextUser = db
-          .prepare('SELECT id, name FROM users WHERE id = ?')
-          .get(data.assigneeId) as { id: string; name: string } | undefined;
-        if (!nextUser) {
-          res.status(404).json({ error: 'Target assignee not found' });
+      if (!requester) {
+        res.status(404).json({ error: 'Requester not found' });
+        return;
+      }
+
+      let assigneeName: string | null = null;
+      if (data.assigneeId) {
+        const assignee = await db.get<{ id: string; name: string }>(
+          'SELECT id, name FROM users WHERE id = $1',
+          [data.assigneeId]
+        );
+        if (!assignee) {
+          res.status(404).json({ error: 'Assignee not found' });
           return;
         }
-        nextAssigneeName = nextUser.name;
+        assigneeName = assignee.name;
       }
-      let prevAssigneeName: string | null = 'Unassigned';
-      if (existing.assignee_id) {
-        const prevUser = db
-          .prepare('SELECT name FROM users WHERE id = ?')
-          .get(existing.assignee_id) as { name: string } | undefined;
-        prevAssigneeName = prevUser?.name ?? existing.assignee_id;
+
+      const seqRow = await db.get<{ next_num: number | string }>(
+        'SELECT next_num FROM ticket_seq WHERE id = 1'
+      );
+      const nextNum = Number(seqRow?.next_num ?? 115);
+      await db.run('UPDATE ticket_seq SET next_num = $1 WHERE id = 1', [
+        nextNum + 1,
+      ]);
+
+      const id = `t-${nextNum}`;
+      const ticketKey = `TCK-${nextNum}`;
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const slaDueIso = new Date(
+        now.getTime() + Number(queue.sla_hours) * 3600 * 1000
+      ).toISOString();
+
+      await db.run(
+        `
+          INSERT INTO tickets (
+            id, ticket_key, title, description, status, priority,
+            queue_id, requester_id, assignee_id, location, tags_json,
+            sla_due_at, resolved_at, closed_at, created_at, updated_at
+          ) VALUES ($1, $2, $3, $4, 'new', $5, $6, $7, $8, $9, $10, $11, NULL, NULL, $12, $13)
+        `,
+        [
+          id,
+          ticketKey,
+          data.title,
+          data.description,
+          data.priority,
+          data.queueId,
+          data.requesterId,
+          data.assigneeId ?? null,
+          data.location,
+          JSON.stringify(data.tags),
+          slaDueIso,
+          nowIso,
+          nowIso,
+        ]
+      );
+
+      await logActivity(db, id, data.requesterId, 'created', null, null, 'new', nowIso);
+      if (assigneeName) {
+        await logActivity(
+          db,
+          id,
+          data.requesterId,
+          'assigned',
+          'assignee',
+          null,
+          assigneeName,
+          nowIso
+        );
       }
-      updates.push('assignee_id = ?');
-      values.push(data.assigneeId);
-      logActivity(
+
+      const detail = await getTicketDetail(db, id);
+      res.status(201).json(detail);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/tickets/:id', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const ticketId = String(req.params.id);
+      const role = req.query.role as UserRole | undefined;
+      const detail = await getTicketDetail(db, ticketId, role);
+      if (!detail) {
+        res.status(404).json({ error: 'Ticket not found' });
+        return;
+      }
+      res.json(detail);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.patch('/api/tickets/:id', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const ticketId = String(req.params.id);
+      const parsed = updateTicketSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid update payload', details: parsed.error.flatten() });
+        return;
+      }
+
+      const existing = await db.get<Record<string, string | null>>(
+        'SELECT * FROM tickets WHERE id = $1',
+        [ticketId]
+      );
+      if (!existing) {
+        res.status(404).json({ error: 'Ticket not found' });
+        return;
+      }
+
+      const data = parsed.data;
+      const nowIso = new Date().toISOString();
+      const updates: string[] = [];
+      const values: SqlParam[] = [];
+      const addVal = (v: SqlParam) => {
+        values.push(v);
+        return `$${values.length}`;
+      };
+
+      if (data.title !== undefined && data.title !== existing.title) {
+        updates.push(`title = ${addVal(data.title)}`);
+        await logActivity(db, ticketId, data.actorId, 'updated', 'title', existing.title, data.title, nowIso);
+      }
+      if (data.description !== undefined && data.description !== existing.description) {
+        updates.push(`description = ${addVal(data.description)}`);
+        await logActivity(db, ticketId, data.actorId, 'updated', 'description', null, 'Updated description', nowIso);
+      }
+      if (data.priority !== undefined && data.priority !== existing.priority) {
+        updates.push(`priority = ${addVal(data.priority)}`);
+        await logActivity(db, ticketId, data.actorId, 'priority_changed', 'priority', existing.priority, data.priority, nowIso);
+      }
+      if (data.location !== undefined && data.location !== existing.location) {
+        updates.push(`location = ${addVal(data.location)}`);
+        await logActivity(db, ticketId, data.actorId, 'updated', 'location', existing.location, data.location, nowIso);
+      }
+      if (data.tags !== undefined) {
+        const nextJson = JSON.stringify(data.tags);
+        if (nextJson !== existing.tags_json) {
+          updates.push(`tags_json = ${addVal(nextJson)}`);
+        }
+      }
+      if (data.queueId !== undefined && data.queueId !== existing.queue_id) {
+        const nextQueue = await db.get<{ id: string; name: string }>(
+          'SELECT id, name FROM queues WHERE id = $1',
+          [data.queueId]
+        );
+        if (!nextQueue) {
+          res.status(404).json({ error: 'Target queue not found' });
+          return;
+        }
+        const prevQueue = await db.get<{ name: string }>(
+          'SELECT name FROM queues WHERE id = $1',
+          [existing.queue_id]
+        );
+        updates.push(`queue_id = ${addVal(data.queueId)}`);
+        await logActivity(
+          db,
+          ticketId,
+          data.actorId,
+          'queue_changed',
+          'queue',
+          prevQueue?.name ?? existing.queue_id,
+          nextQueue.name,
+          nowIso
+        );
+      }
+      if (data.assigneeId !== undefined && data.assigneeId !== existing.assignee_id) {
+        let nextAssigneeName: string | null = 'Unassigned';
+        if (data.assigneeId !== null) {
+          const nextUser = await db.get<{ id: string; name: string }>(
+            'SELECT id, name FROM users WHERE id = $1',
+            [data.assigneeId]
+          );
+          if (!nextUser) {
+            res.status(404).json({ error: 'Target assignee not found' });
+            return;
+          }
+          nextAssigneeName = nextUser.name;
+        }
+        let prevAssigneeName: string | null = 'Unassigned';
+        if (existing.assignee_id) {
+          const prevUser = await db.get<{ name: string }>(
+            'SELECT name FROM users WHERE id = $1',
+            [existing.assignee_id]
+          );
+          prevAssigneeName = prevUser?.name ?? existing.assignee_id;
+        }
+        updates.push(`assignee_id = ${addVal(data.assigneeId)}`);
+        await logActivity(
+          db,
+          ticketId,
+          data.actorId,
+          data.assigneeId ? 'assigned' : 'unassigned',
+          'assignee',
+          prevAssigneeName,
+          nextAssigneeName,
+          nowIso
+        );
+      }
+
+      if (updates.length > 0) {
+        updates.push(`updated_at = ${addVal(nowIso)}`);
+        const idPlaceholder = addVal(ticketId);
+        await db.run(
+          `UPDATE tickets SET ${updates.join(', ')} WHERE id = ${idPlaceholder}`,
+          values
+        );
+      }
+
+      const detail = await getTicketDetail(db, ticketId);
+      res.json(detail);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/tickets/:id/transition', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const ticketId = String(req.params.id);
+      const parsed = transitionSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid transition payload', details: parsed.error.flatten() });
+        return;
+      }
+
+      const existing = await db.get<{
+        id: string;
+        status: TicketStatus;
+        resolved_at: string | null;
+        closed_at: string | null;
+      }>('SELECT id, status, resolved_at, closed_at FROM tickets WHERE id = $1', [
+        ticketId,
+      ]);
+
+      if (!existing) {
+        res.status(404).json({ error: 'Ticket not found' });
+        return;
+      }
+
+      const { toStatus, actorId, note, isInternalNote } = parsed.data;
+      if (!canTransition(existing.status, toStatus)) {
+        res.status(400).json({
+          error: `Invalid status transition from "${existing.status}" to "${toStatus}"`,
+          allowedTransitions: STATUS_TRANSITIONS[existing.status],
+        });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      let resolvedAt = existing.resolved_at;
+      let closedAt = existing.closed_at;
+
+      if (toStatus === 'resolved') {
+        resolvedAt = nowIso;
+      } else if (toStatus === 'closed') {
+        closedAt = nowIso;
+        if (!resolvedAt) resolvedAt = nowIso;
+      } else if (toStatus === 'in_progress') {
+        closedAt = null;
+        if (existing.status === 'resolved' || existing.status === 'closed') {
+          resolvedAt = null;
+        }
+      }
+
+      await db.run(
+        `UPDATE tickets
+         SET status = $1, resolved_at = $2, closed_at = $3, updated_at = $4
+         WHERE id = $5`,
+        [toStatus, resolvedAt, closedAt, nowIso, ticketId]
+      );
+
+      await logActivity(
         db,
         ticketId,
-        data.actorId,
-        data.assigneeId ? 'assigned' : 'unassigned',
-        'assignee',
-        prevAssigneeName,
-        nextAssigneeName,
-        nowIso
-      );
-    }
-
-    if (updates.length > 0) {
-      updates.push('updated_at = ?');
-      values.push(nowIso);
-      values.push(ticketId);
-      db.prepare(`UPDATE tickets SET ${updates.join(', ')} WHERE id = ?`).run(
-        ...values
-      );
-    }
-
-    const detail = getTicketDetail(db, ticketId);
-    res.json(detail);
-  });
-
-  app.post('/api/tickets/:id/transition', (req: Request, res: Response) => {
-    const ticketId = String(req.params.id);
-    const parsed = transitionSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid transition payload', details: parsed.error.flatten() });
-      return;
-    }
-
-    const existing = db
-      .prepare('SELECT id, status, resolved_at, closed_at FROM tickets WHERE id = ?')
-      .get(ticketId) as
-      | {
-          id: string;
-          status: TicketStatus;
-          resolved_at: string | null;
-          closed_at: string | null;
-        }
-      | undefined;
-
-    if (!existing) {
-      res.status(404).json({ error: 'Ticket not found' });
-      return;
-    }
-
-    const { toStatus, actorId, note, isInternalNote } = parsed.data;
-    if (!canTransition(existing.status, toStatus)) {
-      res.status(400).json({
-        error: `Invalid status transition from "${existing.status}" to "${toStatus}"`,
-        allowedTransitions: STATUS_TRANSITIONS[existing.status],
-      });
-      return;
-    }
-
-    const nowIso = new Date().toISOString();
-    let resolvedAt = existing.resolved_at;
-    let closedAt = existing.closed_at;
-
-    if (toStatus === 'resolved') {
-      resolvedAt = nowIso;
-    } else if (toStatus === 'closed') {
-      closedAt = nowIso;
-      if (!resolvedAt) resolvedAt = nowIso;
-    } else if (toStatus === 'in_progress') {
-      // Reopened or resumed
-      closedAt = null;
-      if (existing.status === 'resolved' || existing.status === 'closed') {
-        resolvedAt = null;
-      }
-    }
-
-    db.prepare(
-      `UPDATE tickets
-       SET status = ?, resolved_at = ?, closed_at = ?, updated_at = ?
-       WHERE id = ?`
-    ).run(toStatus, resolvedAt, closedAt, nowIso, ticketId);
-
-    logActivity(
-      db,
-      ticketId,
-      actorId,
-      'status_changed',
-      'status',
-      existing.status,
-      toStatus,
-      nowIso
-    );
-
-    if (note && note.length > 0) {
-      db.prepare(
-        `INSERT INTO ticket_comments (id, ticket_id, author_id, body, is_internal, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`
-      ).run(
-        crypto.randomUUID(),
-        ticketId,
         actorId,
-        note,
-        isInternalNote ? 1 : 0,
+        'status_changed',
+        'status',
+        existing.status,
+        toStatus,
         nowIso
       );
-    }
 
-    const detail = getTicketDetail(db, ticketId);
-    res.json(detail);
+      if (note && note.length > 0) {
+        await db.run(
+          `INSERT INTO ticket_comments (id, ticket_id, author_id, body, is_internal, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [
+            crypto.randomUUID(),
+            ticketId,
+            actorId,
+            note,
+            isInternalNote ? 1 : 0,
+            nowIso,
+          ]
+        );
+      }
+
+      const detail = await getTicketDetail(db, ticketId);
+      res.json(detail);
+    } catch (err) {
+      next(err);
+    }
   });
 
-  app.post('/api/tickets/:id/comments', (req: Request, res: Response) => {
-    const ticketId = String(req.params.id);
-    const parsed = createCommentSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid comment payload', details: parsed.error.flatten() });
-      return;
+  app.post('/api/tickets/:id/comments', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const ticketId = String(req.params.id);
+      const parsed = createCommentSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid comment payload', details: parsed.error.flatten() });
+        return;
+      }
+
+      const ticketExists = await db.get('SELECT id FROM tickets WHERE id = $1', [
+        ticketId,
+      ]);
+      if (!ticketExists) {
+        res.status(404).json({ error: 'Ticket not found' });
+        return;
+      }
+
+      const author = await db.get<{ id: string; role: UserRole }>(
+        'SELECT id, role FROM users WHERE id = $1',
+        [parsed.data.authorId]
+      );
+      if (!author) {
+        res.status(404).json({ error: 'Author not found' });
+        return;
+      }
+
+      if (parsed.data.isInternal && author.role === 'staff') {
+        res.status(403).json({ error: 'Staff requesters cannot post internal notes' });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      await db.run(
+        `INSERT INTO ticket_comments (id, ticket_id, author_id, body, is_internal, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [
+          crypto.randomUUID(),
+          ticketId,
+          parsed.data.authorId,
+          parsed.data.body,
+          parsed.data.isInternal ? 1 : 0,
+          nowIso,
+        ]
+      );
+
+      await db.run('UPDATE tickets SET updated_at = $1 WHERE id = $2', [
+        nowIso,
+        ticketId,
+      ]);
+
+      await logActivity(
+        db,
+        ticketId,
+        parsed.data.authorId,
+        parsed.data.isInternal ? 'internal_note' : 'commented',
+        null,
+        null,
+        null,
+        nowIso
+      );
+
+      const detail = await getTicketDetail(
+        db,
+        ticketId,
+        author.role === 'staff' ? 'staff' : undefined
+      );
+      res.status(201).json(detail);
+    } catch (err) {
+      next(err);
     }
-
-    const ticketExists = db
-      .prepare('SELECT id FROM tickets WHERE id = ?')
-      .get(ticketId);
-    if (!ticketExists) {
-      res.status(404).json({ error: 'Ticket not found' });
-      return;
-    }
-
-    const author = db
-      .prepare('SELECT id, role FROM users WHERE id = ?')
-      .get(parsed.data.authorId) as { id: string; role: UserRole } | undefined;
-    if (!author) {
-      res.status(404).json({ error: 'Author not found' });
-      return;
-    }
-
-    if (parsed.data.isInternal && author.role === 'staff') {
-      res.status(403).json({ error: 'Staff requesters cannot post internal notes' });
-      return;
-    }
-
-    const nowIso = new Date().toISOString();
-    db.prepare(
-      `INSERT INTO ticket_comments (id, ticket_id, author_id, body, is_internal, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    ).run(
-      crypto.randomUUID(),
-      ticketId,
-      parsed.data.authorId,
-      parsed.data.body,
-      parsed.data.isInternal ? 1 : 0,
-      nowIso
-    );
-
-    db.prepare('UPDATE tickets SET updated_at = ? WHERE id = ?').run(
-      nowIso,
-      ticketId
-    );
-
-    logActivity(
-      db,
-      ticketId,
-      parsed.data.authorId,
-      parsed.data.isInternal ? 'internal_note' : 'commented',
-      null,
-      null,
-      null,
-      nowIso
-    );
-
-    const detail = getTicketDetail(
-      db,
-      ticketId,
-      author.role === 'staff' ? 'staff' : undefined
-    );
-    res.status(201).json(detail);
   });
 
-  // Serve built frontend in production
-  const distDir = path.resolve(process.cwd(), 'dist');
-  if (fs.existsSync(path.join(distDir, 'index.html'))) {
-    app.use(express.static(distDir));
-    app.get('/{*splat}', (_req: Request, res: Response) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+  // Serve built frontend locally (on Vercel, CDN serves dist/ directly)
+  if (!process.env.VERCEL) {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    if (fs.existsSync(path.join(distDir, 'index.html'))) {
+      app.use(express.static(distDir));
+      app.get('/{*splat}', (_req: Request, res: Response) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
   }
+
+  // Global error handler
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('[DeskFlow API Error]', err);
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Internal server error',
+    });
+  });
 
   return { app, db };
 }

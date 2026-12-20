@@ -1,99 +1,89 @@
-import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
+import { neon } from '@neondatabase/serverless';
 
-export function createDatabase(dbPath?: string): DatabaseSync {
-  const resolvedPath =
-    dbPath ?? path.resolve(process.cwd(), 'data', 'ticketing.db');
+export type SqlParam = string | number | null;
 
-  if (resolvedPath !== ':memory:') {
-    fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
-  }
-
-  const db = new DatabaseSync(resolvedPath);
-  db.exec('PRAGMA foreign_keys = ON;');
-  if (resolvedPath !== ':memory:') {
-    db.exec('PRAGMA journal_mode = WAL;');
-  }
-
-  initSchema(db);
-  seedIfEmpty(db);
-  return db;
+export interface DbClient {
+  readonly dialect: 'postgres' | 'sqlite';
+  ensureReady(): Promise<void>;
+  all<T = Record<string, unknown>>(
+    sql: string,
+    params?: SqlParam[]
+  ): Promise<T[]>;
+  get<T = Record<string, unknown>>(
+    sql: string,
+    params?: SqlParam[]
+  ): Promise<T | undefined>;
+  run(sql: string, params?: SqlParam[]): Promise<void>;
 }
 
-function initSchema(db: DatabaseSync): void {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS users (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      email TEXT NOT NULL UNIQUE,
-      role TEXT NOT NULL CHECK (role IN ('staff', 'agent', 'admin')),
-      department TEXT NOT NULL,
-      avatar_color TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS queues (
-      id TEXT PRIMARY KEY,
-      slug TEXT NOT NULL UNIQUE,
-      name TEXT NOT NULL,
-      description TEXT NOT NULL,
-      sla_hours INTEGER NOT NULL DEFAULT 24,
-      color TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS ticket_seq (
-      id INTEGER PRIMARY KEY CHECK (id = 1),
-      next_num INTEGER NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS tickets (
-      id TEXT PRIMARY KEY,
-      ticket_key TEXT NOT NULL UNIQUE,
-      title TEXT NOT NULL,
-      description TEXT NOT NULL,
-      status TEXT NOT NULL CHECK (status IN ('new', 'triaged', 'in_progress', 'waiting_on_requester', 'resolved', 'closed')),
-      priority TEXT NOT NULL CHECK (priority IN ('low', 'medium', 'high', 'urgent')),
-      queue_id TEXT NOT NULL REFERENCES queues(id),
-      requester_id TEXT NOT NULL REFERENCES users(id),
-      assignee_id TEXT REFERENCES users(id),
-      location TEXT NOT NULL DEFAULT '',
-      tags_json TEXT NOT NULL DEFAULT '[]',
-      sla_due_at TEXT NOT NULL,
-      resolved_at TEXT,
-      closed_at TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS ticket_comments (
-      id TEXT PRIMARY KEY,
-      ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
-      author_id TEXT NOT NULL REFERENCES users(id),
-      body TEXT NOT NULL,
-      is_internal INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS ticket_activities (
-      id TEXT PRIMARY KEY,
-      ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
-      actor_id TEXT NOT NULL REFERENCES users(id),
-      action TEXT NOT NULL,
-      field TEXT,
-      old_value TEXT,
-      new_value TEXT,
-      created_at TEXT NOT NULL
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_tickets_queue ON tickets(queue_id);
-    CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status);
-    CREATE INDEX IF NOT EXISTS idx_tickets_assignee ON tickets(assignee_id);
-    CREATE INDEX IF NOT EXISTS idx_tickets_updated ON tickets(updated_at DESC);
-    CREATE INDEX IF NOT EXISTS idx_comments_ticket ON ticket_comments(ticket_id);
-    CREATE INDEX IF NOT EXISTS idx_activities_ticket ON ticket_activities(ticket_id);
-  `);
-}
+const SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL UNIQUE,
+    role TEXT NOT NULL CHECK (role IN ('staff', 'agent', 'admin')),
+    department TEXT NOT NULL,
+    avatar_color TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS queues (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    sla_hours INTEGER NOT NULL DEFAULT 24,
+    color TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS ticket_seq (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    next_num INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS tickets (
+    id TEXT PRIMARY KEY,
+    ticket_key TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('new', 'triaged', 'in_progress', 'waiting_on_requester', 'resolved', 'closed')),
+    priority TEXT NOT NULL CHECK (priority IN ('low', 'medium', 'high', 'urgent')),
+    queue_id TEXT NOT NULL REFERENCES queues(id),
+    requester_id TEXT NOT NULL REFERENCES users(id),
+    assignee_id TEXT REFERENCES users(id),
+    location TEXT NOT NULL DEFAULT '',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    sla_due_at TEXT NOT NULL,
+    resolved_at TEXT,
+    closed_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS ticket_comments (
+    id TEXT PRIMARY KEY,
+    ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    author_id TEXT NOT NULL REFERENCES users(id),
+    body TEXT NOT NULL,
+    is_internal INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS ticket_activities (
+    id TEXT PRIMARY KEY,
+    ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    actor_id TEXT NOT NULL REFERENCES users(id),
+    action TEXT NOT NULL,
+    field TEXT,
+    old_value TEXT,
+    new_value TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_tickets_queue ON tickets(queue_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status)`,
+  `CREATE INDEX IF NOT EXISTS idx_tickets_assignee ON tickets(assignee_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_tickets_updated ON tickets(updated_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_comments_ticket ON ticket_comments(ticket_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_activities_ticket ON ticket_activities(ticket_id)`,
+];
 
 function hoursAgo(hours: number): string {
   return new Date(Date.now() - hours * 3600 * 1000).toISOString();
@@ -103,15 +93,17 @@ function hoursFromNow(hours: number): string {
   return new Date(Date.now() + hours * 3600 * 1000).toISOString();
 }
 
-function seedIfEmpty(db: DatabaseSync): void {
-  const row = db.prepare('SELECT COUNT(*) as count FROM users').get() as {
-    count: number;
-  };
-  if (row.count > 0) return;
+interface RawDbOps {
+  get<T = Record<string, unknown>>(sql: string, params?: SqlParam[]): Promise<T | undefined>;
+  run(sql: string, params?: SqlParam[]): Promise<void>;
+}
 
-  const insertUser = db.prepare(
-    'INSERT INTO users (id, name, email, role, department, avatar_color) VALUES (?, ?, ?, ?, ?, ?)'
+async function seedIfEmpty(db: RawDbOps): Promise<void> {
+  const row = await db.get<{ count: number | string }>(
+    'SELECT COUNT(*) AS count FROM users'
   );
+  if (Number(row?.count ?? 0) > 0) return;
+
   const users = [
     ['u-maya', 'Maya Lin', 'maya.lin@company.internal', 'admin', 'Operations Lead', '#4f46e5'],
     ['u-marcus', 'Marcus Chen', 'marcus.chen@company.internal', 'agent', 'IT Support', '#0284c7'],
@@ -120,38 +112,29 @@ function seedIfEmpty(db: DatabaseSync): void {
     ['u-priya', 'Priya Patel', 'priya.patel@company.internal', 'staff', 'Finance', '#7c3aed'],
     ['u-jordan', 'Jordan Alvarez', 'jordan.alvarez@company.internal', 'staff', 'Marketing', '#db2777'],
   ];
-  for (const u of users) insertUser.run(...u);
+  for (const u of users) {
+    await db.run(
+      'INSERT INTO users (id, name, email, role, department, avatar_color) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING',
+      u
+    );
+  }
 
-  const insertQueue = db.prepare(
-    'INSERT INTO queues (id, slug, name, description, sla_hours, color) VALUES (?, ?, ?, ?, ?, ?)'
-  );
   const queues = [
     ['q-it', 'it-support', 'IT Support', 'Laptops, VPN, software licenses, and network issues', 8, '#0284c7'],
     ['q-facilities', 'facilities', 'Facilities', 'Office HVAC, meeting rooms, desks, and building maintenance', 24, '#059669'],
     ['q-security', 'security-access', 'Security & Access', 'Badge access, SSO permissions, and security incidents', 4, '#dc2626'],
     ['q-hr', 'hr-ops', 'HR & Payroll', 'Onboarding equipment, payroll questions, and benefits', 24, '#7c3aed'],
   ];
-  for (const q of queues) insertQueue.run(...q);
+  for (const q of queues) {
+    await db.run(
+      'INSERT INTO queues (id, slug, name, description, sla_hours, color) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING',
+      q
+    );
+  }
 
-  db.prepare('INSERT INTO ticket_seq (id, next_num) VALUES (1, 115)').run();
-
-  const insertTicket = db.prepare(`
-    INSERT INTO tickets (
-      id, ticket_key, title, description, status, priority,
-      queue_id, requester_id, assignee_id, location, tags_json,
-      sla_due_at, resolved_at, closed_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  const insertComment = db.prepare(`
-    INSERT INTO ticket_comments (id, ticket_id, author_id, body, is_internal, created_at)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `);
-
-  const insertActivity = db.prepare(`
-    INSERT INTO ticket_activities (id, ticket_id, actor_id, action, field, old_value, new_value, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `);
+  await db.run(
+    'INSERT INTO ticket_seq (id, next_num) VALUES (1, 115) ON CONFLICT DO NOTHING'
+  );
 
   const tickets = [
     {
@@ -423,118 +406,259 @@ function seedIfEmpty(db: DatabaseSync): void {
   ];
 
   for (const t of tickets) {
-    insertTicket.run(
-      t.id,
-      t.key,
-      t.title,
-      t.description,
-      t.status,
-      t.priority,
-      t.queueId,
-      t.requesterId,
-      t.assigneeId,
-      t.location,
-      JSON.stringify(t.tags),
-      t.slaDueAt,
-      t.resolvedAt,
-      t.closedAt,
-      t.createdAt,
-      t.updatedAt
+    await db.run(
+      `INSERT INTO tickets (
+        id, ticket_key, title, description, status, priority,
+        queue_id, requester_id, assignee_id, location, tags_json,
+        sla_due_at, resolved_at, closed_at, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+      ON CONFLICT DO NOTHING`,
+      [
+        t.id,
+        t.key,
+        t.title,
+        t.description,
+        t.status,
+        t.priority,
+        t.queueId,
+        t.requesterId,
+        t.assigneeId,
+        t.location,
+        JSON.stringify(t.tags),
+        t.slaDueAt,
+        t.resolvedAt,
+        t.closedAt,
+        t.createdAt,
+        t.updatedAt,
+      ]
     );
 
-    insertActivity.run(
-      crypto.randomUUID(),
-      t.id,
-      t.requesterId,
-      'created',
-      null,
-      null,
-      t.status,
-      t.createdAt
+    await db.run(
+      `INSERT INTO ticket_activities (id, ticket_id, actor_id, action, field, old_value, new_value, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING`,
+      [crypto.randomUUID(), t.id, t.requesterId, 'created', null, null, t.status, t.createdAt]
     );
   }
 
-  // Add realistic comments and transitions
-  insertActivity.run(
-    crypto.randomUUID(),
-    't-101',
-    'u-marcus',
-    'assigned',
-    'assignee',
-    null,
-    'Marcus Chen',
-    hoursAgo(5)
-  );
-  insertActivity.run(
-    crypto.randomUUID(),
-    't-101',
-    'u-marcus',
-    'status_changed',
-    'status',
-    'new',
-    'in_progress',
-    hoursAgo(4)
-  );
-  insertComment.run(
-    crypto.randomUUID(),
-    't-101',
-    'u-marcus',
-    'Hi Priya — I pulled your VPN gateway logs and see repeated keepalive timeouts after the macOS 15.2 network extension update. Testing a profile patch on our staging Mac now.',
-    0,
-    hoursAgo(3)
-  );
-  insertComment.run(
-    crypto.randomUUID(),
-    't-101',
-    'u-marcus',
-    'Internal note: Two other Finance laptops on 15.2 show the same MTU mismatch. If lowering MTU to 1280 fixes it, we should push an MDM profile update to all macOS 15.2 devices.',
-    1,
-    hoursAgo(2)
-  );
-  insertComment.run(
-    crypto.randomUUID(),
-    't-101',
-    'u-priya',
-    'Thanks Marcus! Happy to test the patched profile whenever it is ready.',
-    0,
-    hoursAgo(1)
-  );
+  const seedActivities: SqlParam[][] = [
+    [crypto.randomUUID(), 't-101', 'u-marcus', 'assigned', 'assignee', null, 'Marcus Chen', hoursAgo(5)],
+    [crypto.randomUUID(), 't-101', 'u-marcus', 'status_changed', 'status', 'new', 'in_progress', hoursAgo(4)],
+    [crypto.randomUUID(), 't-104', 'u-devon', 'status_changed', 'status', 'in_progress', 'waiting_on_requester', hoursAgo(3)],
+    [crypto.randomUUID(), 't-108', 'u-elena', 'status_changed', 'status', 'in_progress', 'resolved', hoursAgo(6)],
+  ];
+  for (const a of seedActivities) {
+    await db.run(
+      `INSERT INTO ticket_activities (id, ticket_id, actor_id, action, field, old_value, new_value, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING`,
+      a
+    );
+  }
 
-  insertActivity.run(
-    crypto.randomUUID(),
-    't-104',
-    'u-devon',
-    'status_changed',
-    'status',
-    'in_progress',
-    'waiting_on_requester',
-    hoursAgo(3)
-  );
-  insertComment.run(
-    crypto.randomUUID(),
-    't-104',
-    'u-devon',
-    'Can you confirm whether you need the Viewer role or Explorer (Can Publish) role in Tableau? Once confirmed I can provision the Okta group immediately.',
-    0,
-    hoursAgo(3)
-  );
+  const seedComments: SqlParam[][] = [
+    [
+      crypto.randomUUID(),
+      't-101',
+      'u-marcus',
+      'Hi Priya — I pulled your VPN gateway logs and see repeated keepalive timeouts after the macOS 15.2 network extension update. Testing a profile patch on our staging Mac now.',
+      0,
+      hoursAgo(3),
+    ],
+    [
+      crypto.randomUUID(),
+      't-101',
+      'u-marcus',
+      'Internal note: Two other Finance laptops on 15.2 show the same MTU mismatch. If lowering MTU to 1280 fixes it, we should push an MDM profile update to all macOS 15.2 devices.',
+      1,
+      hoursAgo(2),
+    ],
+    [
+      crypto.randomUUID(),
+      't-101',
+      'u-priya',
+      'Thanks Marcus! Happy to test the patched profile whenever it is ready.',
+      0,
+      hoursAgo(1),
+    ],
+    [
+      crypto.randomUUID(),
+      't-104',
+      'u-devon',
+      'Can you confirm whether you need the Viewer role or Explorer (Can Publish) role in Tableau? Once confirmed I can provision the Okta group immediately.',
+      0,
+      hoursAgo(3),
+    ],
+    [
+      crypto.randomUUID(),
+      't-108',
+      'u-elena',
+      'Replaced the ballast and LED driver panel above the 3rd-floor island. Verified steady lighting with no hum.',
+      0,
+      hoursAgo(6),
+    ],
+  ];
+  for (const c of seedComments) {
+    await db.run(
+      `INSERT INTO ticket_comments (id, ticket_id, author_id, body, is_internal, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING`,
+      c
+    );
+  }
+}
 
-  insertComment.run(
-    crypto.randomUUID(),
-    't-108',
-    'u-elena',
-    'Replaced the ballast and LED driver panel above the 3rd-floor island. Verified steady lighting with no hum.',
-    0,
-    hoursAgo(6)
-  );
-  insertActivity.run(
-    crypto.randomUUID(),
-    't-108',
-    'u-elena',
-    'status_changed',
-    'status',
-    'in_progress',
-    'resolved',
-    hoursAgo(6)
-  );
+function expandSqlForSqlite(
+  sql: string,
+  params: SqlParam[]
+): { sql: string; params: SqlParam[] } {
+  const expanded: SqlParam[] = [];
+  const converted = sql.replace(/\$(\d+)/g, (_match, numStr: string) => {
+    const idx = Number(numStr) - 1;
+    expanded.push(params[idx] ?? null);
+    return '?';
+  });
+  return { sql: converted, params: expanded };
+}
+
+class SqliteDbClient implements DbClient {
+  readonly dialect = 'sqlite' as const;
+  private db: DatabaseSync | null = null;
+  private initPromise: Promise<void> | null = null;
+  private readonly dbPath: string;
+
+  constructor(dbPath?: string) {
+    this.dbPath = dbPath ?? path.resolve(process.cwd(), 'data', 'ticketing.db');
+  }
+
+  ensureReady(): Promise<void> {
+    if (!this.initPromise) {
+      this.initPromise = this.initialize();
+    }
+    return this.initPromise;
+  }
+
+  private async initialize(): Promise<void> {
+    const { DatabaseSync } = await import('node:sqlite');
+    if (this.dbPath !== ':memory:') {
+      fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+    }
+    this.db = new DatabaseSync(this.dbPath);
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    if (this.dbPath !== ':memory:') {
+      this.db.exec('PRAGMA journal_mode = WAL;');
+    }
+    for (const stmt of SCHEMA_STATEMENTS) {
+      this.db.exec(stmt);
+    }
+    await seedIfEmpty({
+      get: async <T,>(sql: string, params: SqlParam[] = []) => {
+        const { sql: s, params: p } = expandSqlForSqlite(sql, params);
+        return this.db!.prepare(s).get(...p) as unknown as T | undefined;
+      },
+      run: async (sql: string, params: SqlParam[] = []) => {
+        const { sql: s, params: p } = expandSqlForSqlite(sql, params);
+        this.db!.prepare(s).run(...p);
+      },
+    });
+  }
+
+  async all<T = Record<string, unknown>>(
+    sql: string,
+    params: SqlParam[] = []
+  ): Promise<T[]> {
+    await this.ensureReady();
+    const { sql: s, params: p } = expandSqlForSqlite(sql, params);
+    return this.db!.prepare(s).all(...p) as unknown as T[];
+  }
+
+  async get<T = Record<string, unknown>>(
+    sql: string,
+    params: SqlParam[] = []
+  ): Promise<T | undefined> {
+    await this.ensureReady();
+    const { sql: s, params: p } = expandSqlForSqlite(sql, params);
+    return this.db!.prepare(s).get(...p) as unknown as T | undefined;
+  }
+
+  async run(sql: string, params: SqlParam[] = []): Promise<void> {
+    await this.ensureReady();
+    const { sql: s, params: p } = expandSqlForSqlite(sql, params);
+    this.db!.prepare(s).run(...p);
+  }
+}
+
+class PostgresDbClient implements DbClient {
+  readonly dialect = 'postgres' as const;
+  private sqlClient: ReturnType<typeof neon> | null = null;
+  private initPromise: Promise<void> | null = null;
+  private readonly connectionString: string;
+
+  constructor(connectionString: string) {
+    this.connectionString = connectionString;
+  }
+
+  private getClient() {
+    if (!this.sqlClient) {
+      this.sqlClient = neon(this.connectionString);
+    }
+    return this.sqlClient;
+  }
+
+  ensureReady(): Promise<void> {
+    if (!this.initPromise) {
+      this.initPromise = this.initialize().catch((err) => {
+        this.initPromise = null;
+        throw err;
+      });
+    }
+    return this.initPromise;
+  }
+
+  private async initialize(): Promise<void> {
+    const client = this.getClient();
+    for (const stmt of SCHEMA_STATEMENTS) {
+      await client.query(stmt);
+    }
+    await seedIfEmpty({
+      get: async <T,>(sql: string, params: SqlParam[] = []) => {
+        const rows = (await client.query(sql, params)) as unknown as T[];
+        return rows[0];
+      },
+      run: async (sql: string, params: SqlParam[] = []) => {
+        await client.query(sql, params);
+      },
+    });
+  }
+
+  async all<T = Record<string, unknown>>(
+    sql: string,
+    params: SqlParam[] = []
+  ): Promise<T[]> {
+    await this.ensureReady();
+    const rows = await this.getClient().query(sql, params);
+    return rows as unknown as T[];
+  }
+
+  async get<T = Record<string, unknown>>(
+    sql: string,
+    params: SqlParam[] = []
+  ): Promise<T | undefined> {
+    const rows = await this.all<T>(sql, params);
+    return rows[0];
+  }
+
+  async run(sql: string, params: SqlParam[] = []): Promise<void> {
+    await this.ensureReady();
+    await this.getClient().query(sql, params);
+  }
+}
+
+export function createDatabase(dbPath?: string): DbClient {
+  const databaseUrl =
+    dbPath === ':memory:'
+      ? undefined
+      : process.env.DATABASE_URL || process.env.POSTGRES_URL;
+
+  if (databaseUrl) {
+    return new PostgresDbClient(databaseUrl);
+  }
+  return new SqliteDbClient(dbPath);
 }

@@ -2,13 +2,13 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
-import { createApp } from '../app.ts';
+import { createApp } from '../app.js';
 import type {
   BootstrapPayload,
   DashboardAnalytics,
   PaginatedTicketsResponse,
   TicketDetail,
-} from '../../shared/types.ts';
+} from '../../shared/types.js';
 
 let server: Server;
 let baseUrl: string;

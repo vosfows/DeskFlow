@@ -12,6 +12,7 @@
     "test": "tsx --test server/tests/*.test.ts"
   },
   "dependencies": {
+    "@neondatabase/serverless": "^1.2.2",
     "cors": "^2.8.5",
     "express": "^5.1.0",
     "framer-motion": "^15.0.3",

@@ -1,4 +1,4 @@
-import { createApp } from './app.ts';
+import { createApp } from './app.js';
 
 const PORT = Number(process.env.PORT ?? 3001);
 const DB_PATH = process.env.DB_PATH;
